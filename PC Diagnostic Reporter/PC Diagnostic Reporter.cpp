@@ -1,5 +1,5 @@
 // PC Health Report - Windows diagnostic tool
-#include <winsock2.h>  
+#include <winsock2.h>  // must come before windows.h
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
@@ -598,11 +598,11 @@ std::string tidyReport(const std::string& body) {
 
 int main(int argc, char* argv[]) {
     std::string flag = argc > 1 ? argv[1] : "";
-    if (argc > 2 || (flag != "" && flag != "--silent" && flag != "--menu" && flag != "--hud")) {
-        std::cout << "Usage: program [--silent | --menu | --hud]\n";
+    if (argc > 2 || (flag != "" && flag != "--silent" && flag != "--menu" && flag != "--hud" && flag != "--cli")) {
+        std::cout << "Usage: program [--silent | --menu | --hud | --cli]\n";
         return 2;
     }
-    if (flag == "--hud") {
+    if (flag == "" || flag == "--hud") {  // double-click opens the HUD
         runHud();
         return 0;
     }
