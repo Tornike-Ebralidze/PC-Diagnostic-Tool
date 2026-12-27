@@ -4,7 +4,6 @@
 #include <windows.h>
 #include <iphlpapi.h>
 #include <icmpapi.h>
-#include <tlhelp32.h>
 #include <setupapi.h>
 #include <wuapi.h>
 #pragma comment(lib, "wuguid.lib")
@@ -13,7 +12,6 @@
 #include <cfgmgr32.h>
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "cfgmgr32.lib")
-#include <psapi.h>
 #include <winevt.h>
 #include <algorithm>
 #include <cstdlib>
@@ -29,7 +27,6 @@
 // Tell the Visual Studio linker which libraries to use
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
-#pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "wevtapi.lib")
 #pragma comment(lib, "advapi32.lib")
 
@@ -74,7 +71,7 @@ std::string ipText(const SOCKADDR* address) {
 }
 
 // IP settings of every connected adapter (virtual adapters may show too)
-void addAdapters(std::ostream& out) {
+void addAdapters(std::ostream& out, IPAddr& gateway) {
     ULONG size = 15000;
     std::vector<unsigned char> buffer;
     ULONG result = ERROR_BUFFER_OVERFLOW;
@@ -112,6 +109,9 @@ void addAdapters(std::ostream& out) {
                 out << "  [WARNING: Self-assigned address, check DHCP]\n";
         }
         for (auto* g = a->FirstGatewayAddress; g; g = g->Next)
+            if (gateway == 0)  // remember the first router we find
+                gateway = reinterpret_cast<sockaddr_in*>(g->Address.lpSockaddr)->sin_addr.S_un.S_addr;
+        for (auto* g = a->FirstGatewayAddress; g; g = g->Next)
             out << "  Gateway: " << ipText(g->Address.lpSockaddr) << "\n";
         for (auto* d = a->FirstDnsServerAddress; d; d = d->Next)
             out << "  DNS: " << ipText(d->Address.lpSockaddr) << "\n";
@@ -144,7 +144,8 @@ bool canResolve(const char* host) {
 }
 
 void addNetworkCheck(std::ostream& out) {
-    addAdapters(out);
+    IPAddr gateway = 0;
+    addAdapters(out, gateway);
 
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -153,18 +154,27 @@ void addNetworkCheck(std::ostream& out) {
     }
     IN_ADDR google = {};
     inet_pton(AF_INET, "8.8.8.8", &google);
+    bool routerOk = gateway != 0 && canPing(gateway);
     bool ipOk = canPing(google.S_un.S_addr);
     bool dnsOk = canResolve("google.com");
     WSACleanup();
 
-    out << "Ping 8.8.8.8: " << (ipOk ? "[OK]" : "[WARNING: No reply]") << "\n"
-        << "Resolve google.com: " << (dnsOk ? "[OK]" : "[WARNING: Failed]") << "\n";
-    if (!ipOk && !dnsOk)
-        out << "[CRITICAL: Check connection, gateway or ISP]\n";
+    out << "Step 1, router: " << (routerOk ? "[OK]" : "[WARNING: No reply]") << "\n"
+        << "Step 2, internet (8.8.8.8): " << (ipOk ? "[OK]" : "[WARNING: No reply]") << "\n"
+        << "Step 3, DNS (google.com): " << (dnsOk ? "[OK]" : "[WARNING: Failed]") << "\n";
+
+    if (!ipOk && !dnsOk && !routerOk)
+        out << "[CRITICAL: Cannot reach the router. Check cable, Wi-Fi and router]\n";
+    else if (!ipOk && !dnsOk)
+        out << "[CRITICAL: Router replies but internet does not. Check router or provider]\n";
     else if (!dnsOk)
-        out << "[TIP: Check DNS settings]\n";
+        out << "[TIP: Internet replies but names fail. Check DNS settings]\n";
     else if (!ipOk)
-        out << "[TIP: Ping may be blocked by a firewall]\n";
+        out << "[TIP: DNS works but ping does not. Ping may be blocked]\n";
+    else if (!routerOk)
+        out << "[TIP: Internet works. The router may just ignore ping]\n";
+    else
+        out << "Network path looks fine [OK]\n";
 }
 
 void addMemory(std::ostream& out) {
@@ -238,7 +248,7 @@ std::string toUtf8(const wchar_t* wide) {
     return text;
 }
 
-// ---------- v4: Windows version and processes ----------
+// ---------- v4: Windows version ----------
 std::string readVersionValue(const char* valueName) {
     HKEY key;
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
@@ -262,34 +272,6 @@ void addWindowsVersion(std::ostream& out) {
         product.replace(pos, 10, "Windows 11");
     out << "OS: " << product << " " << readVersionValue("DisplayVersion")
         << " (build " << build << ")\n";
-}
-
-void addTopProcesses(std::ostream& out) {
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) {
-        out << "Processes: unavailable\n";
-        return;
-    }
-    std::vector<std::pair<SIZE_T, std::string>> list;  // (memory, name)
-    PROCESSENTRY32W entry = {};
-    entry.dwSize = sizeof(entry);
-    for (BOOL ok = Process32FirstW(snapshot, &entry); ok;
-        ok = Process32NextW(snapshot, &entry)) {
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-            entry.th32ProcessID);
-        if (!process)
-            continue;  // some system processes refuse access
-        PROCESS_MEMORY_COUNTERS counters = {};
-        if (GetProcessMemoryInfo(process, &counters, sizeof(counters)))
-            list.push_back({ counters.WorkingSetSize, toUtf8(entry.szExeFile) });
-        CloseHandle(process);
-    }
-    CloseHandle(snapshot);
-
-    std::sort(list.rbegin(), list.rend());  // biggest first
-    out << "Top processes by memory:\n";
-    for (size_t i = 0; i < list.size() && i < 5; ++i)
-        out << "  " << list[i].second << ": " << list[i].first / (1024.0 * 1024.0) << " MB\n";
 }
 
 // ---------- v5: services and pending reboot ----------
@@ -619,7 +601,6 @@ int main(int argc, char* argv[]) {
     addPendingReboot(report);
     section(report, "MEMORY");
     addMemory(report);
-    addTopProcesses(report);
     section(report, "STORAGE");
     addDisks(report);
     section(report, "SERVICES");

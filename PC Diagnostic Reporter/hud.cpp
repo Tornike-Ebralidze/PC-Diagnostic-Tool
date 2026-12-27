@@ -12,22 +12,41 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include "resource.h"  // IDI_ICON1
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+
+bool darkMode = true;
+void colourReport();  // defined further down
 
 const int REPORT_BUTTON = 1;
 const int THEME_BUTTON = 2;
 const int COPY_BUTTON = 3;
 const int FOLDER_BUTTON = 4;
 const int HTML_BUTTON = 5;
+COLORREF accent() { return darkMode ? RGB(34, 230, 255) : RGB(0, 115, 140); }
+
+void fillBox(HDC dc, int left, int top, int right, int bottom, COLORREF colour) {
+    RECT box = { left, top, right, bottom };
+    HBRUSH brush = CreateSolidBrush(colour);
+    FillRect(dc, &box, brush);
+    DeleteObject(brush);
+}
+
+void writeText(HDC dc, int x, int y, const std::string& text, COLORREF colour) {
+    SetTextColor(dc, colour);
+    TextOutA(dc, x, y, text.c_str(), static_cast<int>(text.size()));
+}
 
 // Defined in main.cpp
 bool canPing(unsigned long target);
 bool canResolve(const char* host);
 bool rebootPending();
-void colourReport();
+void addAdapters(std::ostream& out, unsigned long& gateway);
+void addServices(std::ostream& out);
+std::atomic<int> routerState{ -1 };
 
 std::atomic<int> internetState{ -1 }, dnsState{ -1 };  // -1 checking, 0 failed, 1 OK
 std::atomic<bool> checking{ false };
@@ -39,6 +58,10 @@ void checkNetwork() {
     std::thread([] {
         WSADATA wsa;
         if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
+            std::ostringstream unused;  // we only want the gateway address
+            unsigned long gateway = 0;
+            addAdapters(unused, gateway);
+            routerState = gateway != 0 && canPing(gateway) ? 1 : 0;
             internetState = canPing(0x08080808) ? 1 : 0;  // 8.8.8.8
             dnsState = canResolve("google.com") ? 1 : 0;
             WSACleanup();
@@ -46,12 +69,11 @@ void checkNetwork() {
         checking = false;
         }).detach();
 }
-bool darkMode = true;
 HWND reportWindow = nullptr;
 HWND reportText = nullptr;
 
-COLORREF backColour() { return darkMode ? RGB(30, 30, 30) : RGB(255, 255, 255); }
-COLORREF textColour() { return darkMode ? RGB(230, 230, 230) : RGB(20, 20, 20); }
+COLORREF backColour() { return darkMode ? RGB(5, 11, 20) : RGB(245, 250, 252); }
+COLORREF textColour() { return darkMode ? RGB(216, 246, 255) : RGB(10, 30, 45); }
 
 void fillBackground(HWND window, HDC dc) {
     RECT area;
@@ -76,14 +98,17 @@ void applyTheme(HWND window) {
 
 // We draw the buttons ourselves so they can be dark
 void drawButton(const DRAWITEMSTRUCT* item) {
-    HBRUSH brush = CreateSolidBrush(darkMode ? RGB(60, 60, 60) : RGB(225, 225, 225));
+    HBRUSH brush = CreateSolidBrush(darkMode ? RGB(10, 24, 38) : RGB(225, 240, 245));
     FillRect(item->hDC, &item->rcItem, brush);
     DeleteObject(brush);
+    HBRUSH border = CreateSolidBrush(accent());
+    FrameRect(item->hDC, &item->rcItem, border);
+    DeleteObject(border);
     char label[64] = "";
     GetWindowTextA(item->hwndItem, label, sizeof(label));
     RECT area = item->rcItem;
     SetBkMode(item->hDC, TRANSPARENT);
-    SetTextColor(item->hDC, textColour());
+    SetTextColor(item->hDC, accent());
     DrawTextA(item->hDC, label, -1, &area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
@@ -144,6 +169,19 @@ void colourReport() {
             setTextColourOf(SCF_SELECTION, darkMode ? tag.dark : tag.light);
         }
     }
+    // Section headings get the accent colour
+    for (const wchar_t* start : { L"----------", L"===========" }) {
+        size_t at = text.find(start);
+        while (at != std::wstring::npos) {
+            size_t end = text.find(L'\n', at);
+            if (end == std::wstring::npos)
+                end = text.size();
+            CHARRANGE range = { static_cast<LONG>(at), static_cast<LONG>(end) };
+            SendMessageW(reportText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range));
+            setTextColourOf(SCF_SELECTION, accent());
+            at = text.find(start, end);
+        }
+    }
     SendMessageW(reportText, EM_SETSEL, 0, 0);  // clear selection, back to top
 }
 
@@ -154,7 +192,7 @@ void copyReport(HWND window) {
         text += c;
     }
     if (text.empty()) {
-        MessageBoxA(window, "Run the full report first.", "PC Health", MB_OK);
+        MessageBoxA(window, "Run the full report first.", "PC Diagnostic Tool", MB_OK);
         return;
     }
     if (!OpenClipboard(window))
@@ -192,7 +230,7 @@ void saveHtml(HWND window) {
         body << "</span>\n";
     }
     if (body.str().empty()) {
-        MessageBoxA(window, "Run the full report first.", "PC Health", MB_OK);
+        MessageBoxA(window, "Run the full report first.", "PC Diagnostic Tool", MB_OK);
         return;
     }
     std::ofstream file("health_report.html");
@@ -205,19 +243,7 @@ void saveHtml(HWND window) {
     if (file)
         ShellExecuteA(window, "open", "health_report.html", nullptr, nullptr, SW_SHOWNORMAL);
     else
-        MessageBoxA(window, "Could not save the HTML file.", "PC Health", MB_ICONERROR);
-}
-
-// A coloured dot with a label
-void drawStatus(HDC dc, int& y, const std::string& label, int state) {
-    COLORREF colour = state == 1 ? RGB(40, 180, 90) : state == 0 ? RGB(220, 60, 60) : RGB(150, 150, 150);
-    HBRUSH brush = CreateSolidBrush(colour);
-    HGDIOBJ old = SelectObject(dc, brush);
-    Ellipse(dc, 20, y + 3, 32, y + 15);
-    SelectObject(dc, old);
-    DeleteObject(brush);
-    TextOutA(dc, 40, y, label.c_str(), static_cast<int>(label.size()));
-    y += 24;
+        MessageBoxA(window, "Could not save the HTML file.", "PC Diagnostic Tool", MB_ICONERROR);
 }
 
 // Show health_report.txt in our own window
@@ -229,6 +255,7 @@ void showReport() {
         type.hInstance = app;
         type.lpszClassName = "HealthReport";
         type.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        type.hIcon = LoadIconA(app, MAKEINTRESOURCEA(IDI_ICON1));
         RegisterClassA(&type);  // harmless if already registered
         reportWindow = CreateWindowA("HealthReport", "Full report", WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT, CW_USEDEFAULT, 700, 700, nullptr, nullptr, app, nullptr);
@@ -250,24 +277,40 @@ void showReport() {
 }
 HANDLE reportProcess = nullptr;  // set while the full report is running
 
-// A label with a coloured bar showing how full something is
+// A label with a 20-segment bar showing how full something is
 void drawBar(HDC dc, int& y, const std::string& label, double percent, bool warn) {
-    TextOutA(dc, 20, y, label.c_str(), static_cast<int>(label.size()));
-    RECT bar = { 20, y + 22, 380, y + 36 };
-    FillRect(dc, &bar, static_cast<HBRUSH>(GetStockObject(LTGRAY_BRUSH)));
-    bar.right = 20 + static_cast<int>(360 * percent / 100);
-    HBRUSH colour = CreateSolidBrush(warn ? RGB(200, 50, 50) : RGB(40, 150, 80));
-    FillRect(dc, &bar, colour);
-    DeleteObject(colour);  // free it, or the program leaks on every repaint
+    COLORREF colour = warn ? RGB(255, 77, 109) : accent();
+    writeText(dc, 20, y, label, warn ? colour : textColour());
+    int lit = static_cast<int>(percent / 5 + 0.5);
+    for (int i = 0; i < 20; ++i) {
+        int x = 20 + i * 18;
+        fillBox(dc, x, y + 22, x + 15, y + 38,
+            i < lit ? colour : darkMode ? RGB(19, 40, 58) : RGB(212, 228, 235));
+    }
     y += 52;
+}
+
+// A bordered tile. state: 1 good, 0 bad, -1 unknown
+void drawTile(HDC dc, int x, int y, const char* label, const std::string& value, int state) {
+    RECT box = { x, y, x + 176, y + 52 };
+    HBRUSH border = CreateSolidBrush(darkMode ? RGB(29, 90, 112) : RGB(150, 190, 205));
+    FrameRect(dc, &box, border);
+    DeleteObject(border);
+    writeText(dc, x + 10, y + 8, label, darkMode ? RGB(127, 169, 187) : RGB(70, 100, 115));
+    COLORREF colour = state == 1 ? (darkMode ? RGB(77, 255, 166) : RGB(0, 125, 60))
+        : state == 0 ? RGB(255, 77, 109) : textColour();
+    writeText(dc, x + 10, y + 28, value, colour);
 }
 
 void paintHud(HWND window) {
     PAINTSTRUCT paint;
     HDC dc = BeginPaint(window, &paint);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, textColour());
-    int y = 95;
+    static HFONT font = CreateFontA(17, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+        0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, "Consolas");
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    writeText(dc, 20, 95, "SYSTEM // HEALTH", accent());
+    int y = 128;
 
     MEMORYSTATUSEX mem = {};
     mem.dwLength = sizeof(mem);
@@ -290,17 +333,27 @@ void paintHud(HWND window) {
     }
 
     ULONGLONG hours = GetTickCount64() / 3600000;
-    std::string uptime = "Uptime: " + std::to_string(hours / 24) + " days, " +
-        std::to_string(hours % 24) + " hours";
-    if (hours > 7 * 24)
-        uptime += "  (reboot recommended)";
-    TextOutA(dc, 20, y, uptime.c_str(), static_cast<int>(uptime.size()));
-    y += 30;
+    std::string uptime = std::to_string(hours / 24) + "d " + std::to_string(hours % 24) + "h";
     bool pending = rebootPending();
-    drawStatus(dc, y, pending ? "Restart pending: Yes" : "Restart pending: No", pending ? 0 : 1);
     int net = internetState, dns = dnsState;
-    drawStatus(dc, y, net < 0 ? "Internet: checking..." : net ? "Internet: OK" : "Internet: no ping reply", net);
-    drawStatus(dc, y, dns < 0 ? "DNS: checking..." : dns ? "DNS: OK" : "DNS: failed", dns);
+    y += 4;
+    int router = routerState;
+    std::ostringstream services;
+    addServices(services);
+    std::string result = services.str();
+    bool servicesOk = result.find("WARNING") == std::string::npos &&
+        result.find("unavailable") == std::string::npos;
+
+    // Network path first: router, internet, DNS
+    drawTile(dc, 20, y, "Router", router < 0 ? "Checking..." : router ? "OK" : "No reply",
+        router == 0 && net == 1 ? -1 : router);  // not red if internet works
+    drawTile(dc, 204, y, "Internet", net < 0 ? "Checking..." : net ? "OK" : "No reply", net);
+    drawTile(dc, 20, y + 60, "DNS", dns < 0 ? "Checking..." : dns ? "OK" : "Failed", dns);
+    drawTile(dc, 204, y + 60, "Services", servicesOk ? "OK" : "Check report", servicesOk);
+    drawTile(dc, 20, y + 120, "Restart pending", pending ? "Yes" : "No", pending ? 0 : 1);
+    drawTile(dc, 204, y + 120, "Uptime", hours > 7 * 24 ? uptime + " reboot" : uptime,
+        hours > 7 * 24 ? 0 : -1);
+    SelectObject(dc, oldFont);
     EndPaint(window, &paint);
 }
 
@@ -316,7 +369,7 @@ void startReport(HWND window) {
     PROCESS_INFORMATION info = {};
     if (!CreateProcessA(path, &command[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
         nullptr, nullptr, &startup, &info)) {
-        MessageBoxA(window, "Could not start the report.", "PC Health", MB_ICONERROR);
+        MessageBoxA(window, "Could not start the report.", "PC Diagnostic Tool", MB_ICONERROR);
         return;
     }
     CloseHandle(info.hThread);
@@ -337,7 +390,7 @@ void checkReport(HWND window) {
     if (code == 0)
         showReport();
     else
-        MessageBoxA(window, "The report failed.", "PC Health", MB_ICONERROR);
+        MessageBoxA(window, "The report failed.", "PC Diagnostic Tool", MB_ICONERROR);
 }
 
 LRESULT CALLBACK hudProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -390,11 +443,12 @@ void runHud() {
     type.hInstance = GetModuleHandleA(nullptr);
     type.lpszClassName = "HealthHud";
     type.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    type.hIcon = LoadIconA(type.hInstance, MAKEINTRESOURCEA(IDI_ICON1));
     RegisterClassA(&type);
 
-    HWND window = CreateWindowA("HealthHud", "PC Health HUD",
+    HWND window = CreateWindowA("HealthHud", "PC Diagnostic Tool",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT, 420, 560, nullptr, nullptr, type.hInstance, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, 420, 620, nullptr, nullptr, type.hInstance, nullptr);
     if (!window)
         return;
     CreateWindowA("BUTTON", "Run full report", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 20, 15, 120, 30,
