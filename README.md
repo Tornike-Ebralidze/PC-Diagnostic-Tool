@@ -16,6 +16,9 @@
 
 Instead of opening a dozen separate Windows consoles to diagnose a slow or broken machine, the tool gathers everything automatically and flags what needs attention first.
 
+<img width="398" height="608" alt="image" src="https://github.com/user-attachments/assets/500aa2a7-ba61-4bcf-b177-0c0149eadc3c" />
+<img width="400" height="606" alt="image" src="https://github.com/user-attachments/assets/244ea9eb-ac84-4a36-a80d-08d1e72d1872" />
+
 ## 📚 Features
 
 - **Live Win32 HUD (Default Launch):** Refreshes every 2 seconds with 20-segment usage bars for RAM and all fixed drives, plus live status tiles for Router, Internet, DNS, Services, Pending Restart, and Uptime.
