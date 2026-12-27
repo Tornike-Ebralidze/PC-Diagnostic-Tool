@@ -4,6 +4,7 @@
 #include <richedit.h>
 #include <shellapi.h>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 #pragma comment(lib, "shell32.lib")
@@ -114,13 +115,81 @@ void drawButton(const DRAWITEMSTRUCT* item) {
     DrawTextA(item->hDC, label, -1, &area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+// ---------- Status strip at the top of the report window ----------
+const int STRIP = 30;          // height in pixels
+int stripState = 0;            // 0 done, 1 checking, 2 check failed
+int frame = 0;                 // which dot is lit
+std::string refreshedAt;       // such as 19:34
+bool checkNow = false;          // set when the report window is closed
+
+void layoutReport() {
+    RECT area;
+    GetClientRect(reportWindow, &area);
+    MoveWindow(reportText, 0, STRIP, area.right, area.bottom - STRIP, TRUE);
+}
+
+void repaintStrip() {
+    RECT strip = { 0, 0, 4000, STRIP };
+    InvalidateRect(reportWindow, &strip, TRUE);
+}
+
+void showStrip(int state) {
+    if (!reportWindow)
+        return;
+    stripState = state;
+    if (state == 1)
+        SetTimer(reportWindow, 2, 200, nullptr);  // animate only while checking
+    else
+        KillTimer(reportWindow, 2);
+    repaintStrip();
+}
+
+void paintStrip(HWND window) {
+    PAINTSTRUCT paint;
+    HDC dc = BeginPaint(window, &paint);
+    RECT area;
+    GetClientRect(window, &area);
+    fillBox(dc, 0, 0, area.right, STRIP, darkMode ? RGB(10, 24, 38) : RGB(225, 240, 245));
+    fillBox(dc, 0, STRIP - 1, area.right, STRIP, accent());
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+    if (stripState == 1) {
+        writeText(dc, 12, 8, "Checking for updates", accent());
+        for (int i = 0; i < 3; ++i) {  // three dots, lit one after another
+            int x = 145 + i * 12;
+            fillBox(dc, x, 12, x + 7, 19, i == frame % 3 ? accent()
+                : darkMode ? RGB(29, 90, 112) : RGB(150, 190, 205));
+        }
+    }
+    else if (stripState == 2)
+        writeText(dc, 12, 8, "Could not refresh, showing the last report", RGB(255, 77, 109));
+    else
+        writeText(dc, 12, 8, "Report refreshed at " + refreshedAt,
+            darkMode ? RGB(77, 255, 166) : RGB(0, 125, 60));
+    SelectObject(dc, oldFont);
+    EndPaint(window, &paint);
+}
+
 LRESULT CALLBACK reportProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_SIZE:
-        MoveWindow(reportText, 0, 0, LOWORD(lParam), HIWORD(lParam), TRUE);
+        if (reportText) {
+            layoutReport();
+            repaintStrip();
+        }
+        return 0;
+    case WM_TIMER:
+        ++frame;
+        repaintStrip();
+        return 0;
+    case WM_PAINT:
+        paintStrip(window);
         return 0;
     case WM_DESTROY:
         reportWindow = nullptr;
+        reportText = nullptr;
+        stripState = 0;
+        checkNow = true;
         return 0;
     }
     return DefWindowProcA(window, message, wParam, lParam);
@@ -287,9 +356,7 @@ void showReport() {
         static HFONT font = CreateFontA(18, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
             0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, "Consolas");
         SendMessageA(reportText, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        RECT area;
-        GetClientRect(reportWindow, &area);
-        MoveWindow(reportText, 0, 0, area.right, area.bottom, TRUE);
+        layoutReport();
     }
     SetWindowTextW(reportText, widen(readReport()).c_str());
     applyTheme(reportWindow);
@@ -425,9 +492,27 @@ void paintHud(HWND window) {
 
 bool refreshing = false;   // is the current run an automatic one?
 ULONGLONG lastRun = 0;     // when the last run finished
+bool prefetching = false;  // getting a report ready before anyone asks
+bool haveReport = false;   // has a report been made since the app opened?
 
 // Run this same program in the background
 void startReport(HWND window, bool refresh = false) {
+    if (!refresh && reportProcess && prefetching) {
+        // Already half way there: wait for this run instead of starting over
+        prefetching = refreshing = false;
+        SetDlgItemTextA(window, REPORT_BUTTON, "Running...");
+        EnableWindow(GetDlgItem(window, REPORT_BUTTON), FALSE);
+        return;
+    }
+    bool openSaved = !refresh && haveReport;
+    if (openSaved) {
+        showReport();    // open the last report at once...
+        refresh = true;  // ...and check again behind it
+        if (reportProcess) {
+            showStrip(1);
+            return;
+        }
+    }
     if (reportProcess) {
         if (refresh || !refreshing)
             return;
@@ -455,6 +540,8 @@ void startReport(HWND window, bool refresh = false) {
     CloseHandle(info.hThread);
     reportProcess = info.hProcess;
     refreshing = refresh;
+    if (refresh && reportWindow)
+        showStrip(1);
     if (!refresh) {
         SetDlgItemTextA(window, REPORT_BUTTON, "Running...");
         EnableWindow(GetDlgItem(window, REPORT_BUTTON), FALSE);
@@ -480,8 +567,11 @@ void updateReport() {
 
 void checkReport(HWND window) {
     if (!reportProcess) {
-        if (reportWindow && !IsIconic(reportWindow) && GetTickCount64() - lastRun >= 60000)
+        // Keep checking while the app is open, even with the report closed
+        if (checkNow || GetTickCount64() - lastRun >= 60000) {
+            checkNow = false;
             startReport(window, true);
+        }
         return;
     }
     if (WaitForSingleObject(reportProcess, 0) != WAIT_OBJECT_0)
@@ -491,6 +581,19 @@ void checkReport(HWND window) {
     CloseHandle(reportProcess);
     reportProcess = nullptr;
     lastRun = GetTickCount64();
+    if (code == 0) {
+        haveReport = true;
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        char time[8];
+        snprintf(time, sizeof(time), "%02d:%02d", now.wHour, now.wMinute);
+        refreshedAt = time;
+    }
+    showStrip(code == 0 ? 0 : 2);
+    if (prefetching) {  // finished before anyone clicked: keep it for later
+        prefetching = false;
+        return;
+    }
     if (refreshing) {
         if (code == 0 && reportWindow)
             updateReport();
@@ -578,6 +681,8 @@ void runHud() {
     checkNetwork();
     applyTheme(window);
     SetTimer(window, 1, 2000, nullptr);
+    startReport(window, true);  // start preparing the full report straight away
+    prefetching = reportProcess != nullptr;
 
     MSG message;
     while (GetMessageA(&message, nullptr, 0, 0) > 0) {

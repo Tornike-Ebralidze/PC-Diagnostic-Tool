@@ -21,10 +21,12 @@
 #include <lmcons.h>  // UNLEN (max user name length)
 #include <ctime>
 #include <fstream>
+#include <functional>  // std::ref
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Tell the Visual Studio linker which libraries to use
@@ -611,15 +613,15 @@ void addDrivers(std::ostream& out) {
     out << drivers.str();
 }
 
-// Ask Windows Update what is waiting. type is "Driver" or "Software"
-void addUpdates(std::ostream& out, const std::wstring& type, const char* label, std::string& pending) {
+// Ask Windows Update once for everything waiting, then sort Windows from drivers
+void addUpdates(std::ostream& windowsOut, std::ostream& driverOut, std::string& pending) {
     HRESULT started = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     IUpdateSession* session = nullptr;
     IUpdateSearcher* searcher = nullptr;
     ISearchResult* result = nullptr;
     IUpdateCollection* updates = nullptr;
     // Without DeploymentAction, Windows leaves out optional updates
-    std::wstring base = L"IsInstalled=0 and IsHidden=0 and Type='" + type + L"' and DeploymentAction=";
+    std::wstring base = L"IsInstalled=0 and IsHidden=0 and DeploymentAction=";
     BSTR query = SysAllocString(
         (base + L"'Installation' or " + base + L"'OptionalInstallation'").c_str());
     OperationResultCode outcome = orcFailed;
@@ -634,18 +636,18 @@ void addUpdates(std::ostream& out, const std::wstring& type, const char* label, 
         && SUCCEEDED(result->get_Updates(&updates))
         && SUCCEEDED(updates->get_Count(&count));
 
-    if (!ok)
-        out << label << " update check: [WARNING: Could not complete]\n";
-    else if (count == 0)
-        out << label << " updates offered: none [OK]\n";
-    else
-        out << label << " updates offered: FOUND (" << count << ")\n";
+    LONG windowsCount = 0, driverCount = 0;
+    std::string windowsNames, driverNames;
 
     // Remember each name for NEEDS ATTENTION
     for (LONG i = 0; ok && i < count; ++i) {
         IUpdate* update = nullptr;
         if (FAILED(updates->get_Item(i, &update)))
             continue;
+        UpdateType kind = utSoftware;
+        update->get_Type(&kind);
+        bool driver = kind == utDriver;
+        ++(driver ? driverCount : windowsCount);
         BSTR title = nullptr;
         if (SUCCEEDED(update->get_Title(&title)) && title) {
             // Windows marks optional updates in one of two ways
@@ -659,12 +661,26 @@ void addUpdates(std::ostream& out, const std::wstring& type, const char* label, 
                     optional = true;
                 extra->Release();
             }
-            pending += "  * " + std::string(label) + " update: " +
+            (driver ? driverNames : windowsNames) += std::string("  * ") +
+                (driver ? "Driver" : "Windows") + " update: " +
                 (optional ? "OPTIONAL - " : "") + toUtf8(title) + "\n";
             SysFreeString(title);
         }
         update->Release();
     }
+
+    pending = windowsNames + driverNames;
+
+    auto summary = [ok](std::ostream& out, const char* label, LONG found) {
+        if (!ok)
+            out << label << " update check: [WARNING: Could not complete]\n";
+        else if (found == 0)
+            out << label << " updates offered: none [OK]\n";
+        else
+            out << label << " updates offered: FOUND (" << found << ")\n";
+        };
+    summary(windowsOut, "Windows", windowsCount);
+    summary(driverOut, "Driver", driverCount);
 
     // COM objects must be released by hand
     if (updates) updates->Release();
@@ -767,28 +783,30 @@ int main(int argc, char* argv[]) {
     addUptime(report);
     addPendingReboot(report);
     addUpdatePause(report);
+    // Windows Update is the slow part, so it runs while everything else is checked
     if (!silent)
-        std::cout << "Asking Windows Update, this can take a while...\n";
-    addUpdates(report, L"Software", "Windows", pending);
-    section(report, "MEMORY");
-    addMemory(report);
-    section(report, "STORAGE");
-    addDisks(report);
-    section(report, "SERVICES");
-    addServices(report);
-    section(report, "NETWORK");
-    if (!silent)
-        std::cout << "Checking network, please wait...\n\n";
-    addNetworkCheck(report);
-    section(report, "DRIVERS");
-    addDrivers(report);
-    if (!silent)
-        std::cout << "Asking Windows Update, this can take a while...\n";
-    addUpdates(report, L"Driver", "Driver", pending);
-    section(report, "ERRORS, LAST 24 HOURS");
-    addEvents(report, L"System");
-    addEvents(report, L"Application");
-    std::string text = tidyReport(report.str(), pending);
+        std::cout << "Checking the PC and Windows Update, this can take a while...\n";
+    std::ostringstream windowsUpdates, driverUpdates, errors;
+    std::thread updateCheck(addUpdates, std::ref(windowsUpdates), std::ref(driverUpdates),
+        std::ref(pending));
+    std::ostringstream checks;
+    checks << std::fixed << std::setprecision(1);
+    section(checks, "MEMORY");
+    addMemory(checks);
+    section(checks, "STORAGE");
+    addDisks(checks);
+    section(checks, "SERVICES");
+    addServices(checks);
+    section(checks, "NETWORK");
+    addNetworkCheck(checks);
+    section(checks, "DRIVERS");
+    addDrivers(checks);
+    section(errors, "ERRORS, LAST 24 HOURS");
+    addEvents(errors, L"System");
+    addEvents(errors, L"Application");
+    updateCheck.join();  // wait for Windows Update to answer
+    std::string text = tidyReport(report.str() + windowsUpdates.str() +
+        checks.str() + driverUpdates.str() + errors.str(), pending);
 
     std::ofstream file("health_report.txt");
     file << text;
