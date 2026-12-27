@@ -28,6 +28,8 @@ const int THEME_BUTTON = 2;
 const int COPY_BUTTON = 3;
 const int FOLDER_BUTTON = 4;
 const int HTML_BUTTON = 5;
+const int FIX_BUTTON = 6;
+void showQuickFixes(HWND window);
 COLORREF accent() { return darkMode ? RGB(34, 230, 255) : RGB(0, 115, 140); }
 
 void fillBox(HDC dc, int left, int top, int right, int bottom, COLORREF colour) {
@@ -624,6 +626,8 @@ LRESULT CALLBACK hudProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
     case WM_COMMAND:
         if (LOWORD(wParam) == REPORT_BUTTON)
             startReport(window);
+        if (LOWORD(wParam) == FIX_BUTTON)
+            showQuickFixes(window);
         if (LOWORD(wParam) == COPY_BUTTON)
             copyReport(window);
         if (LOWORD(wParam) == FOLDER_BUTTON)
@@ -665,19 +669,20 @@ void runHud() {
         CW_USEDEFAULT, CW_USEDEFAULT, 420, 620, nullptr, nullptr, type.hInstance, nullptr);
     if (!window)
         return;
-    CreateWindowA("BUTTON", "Run full report", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 20, 15, 120, 30,
-        window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(REPORT_BUTTON)),
-        type.hInstance, nullptr);
-    CreateWindowA("BUTTON", "Light mode", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-        260, 50, 120, 30, window,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(THEME_BUTTON)), type.hInstance, nullptr);
-    auto addButton = [&](const char* label, int id, int x, int y) {
-        CreateWindowA("BUTTON", label, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, x, y, 115, 30,
+
+    // All six buttons share one size, in three columns and two rows
+    auto addButton = [&](const char* label, int id, int column, int row) {
+        CreateWindowA("BUTTON", label, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            20 + column * 121, 15 + row * 36, 115, 30,
             window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), type.hInstance, nullptr);
         };
-    addButton("Copy report", COPY_BUTTON, 142, 15);
-    addButton("Open folder", FOLDER_BUTTON, 262, 15);
-    addButton("Save as HTML", HTML_BUTTON, 20, 50);
+    addButton("Run full report", REPORT_BUTTON, 0, 0);
+    addButton("Copy report", COPY_BUTTON, 1, 0);
+    addButton("Open folder", FOLDER_BUTTON, 2, 0);
+    addButton("Save as HTML", HTML_BUTTON, 0, 1);
+    addButton("Quick fixes", FIX_BUTTON, 1, 1);
+    addButton("Light mode", THEME_BUTTON, 2, 1);
+
     checkNetwork();
     applyTheme(window);
     SetTimer(window, 1, 2000, nullptr);

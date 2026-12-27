@@ -67,6 +67,63 @@ void addComputerName(std::ostream& out) {
         out << "Computer: unavailable\n";
 }
 
+// ---------- PC make, model and serial number ----------
+// Look through the SMBIOS table (filled in by the PC maker) for "System Information"
+void readSystemInfo(const std::vector<unsigned char>& table, std::string& make,
+    std::string& model, std::string& serial) {
+    size_t at = 8;  // skip the header Windows puts in front
+    while (at + 4 <= table.size()) {
+        unsigned char type = table[at], length = table[at + 1];
+        if (length < 4 || at + length > table.size())
+            return;
+        std::vector<std::string> strings;  // the text follows the fixed part
+        size_t pos = at + length;
+        while (pos < table.size() && table[pos] != 0) {
+            std::string text;
+            while (pos < table.size() && table[pos] != 0)
+                text += static_cast<char>(table[pos++]);
+            strings.push_back(text);
+            ++pos;
+        }
+        if (type == 1 && length >= 8) {
+            auto pick = [&](size_t offset) {
+                size_t number = table[at + offset];  // 1 means the first string
+                return number > 0 && number <= strings.size() ? strings[number - 1] : "";
+                };
+            make = pick(4);
+            model = pick(5);
+            serial = pick(7);
+            return;
+        }
+        at = pos + (strings.empty() ? 2 : 1);  // step over the closing zeros
+    }
+}
+
+// Custom-built PCs often leave placeholder text here
+void addHardwareLine(std::ostream& out, const char* label, const std::string& value) {
+    // Compare in lower case, because makers capitalize these differently
+    std::string low = value;
+    for (char& c : low)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    bool missing = low.empty() || low.find("filled by o.e.m") != std::string::npos ||  // ignores extra spaces
+        low == "default string" || low == "system serial number" ||
+        low == "system product name" || low == "system manufacturer";
+    out << label << ": " << (missing ? "Not Set By Manufacturer" : value) << "\n";
+}
+
+void addHardware(std::ostream& out) {
+    std::string make, model, serial;
+    DWORD size = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);  // ask how big it is
+    if (size > 0) {
+        std::vector<unsigned char> table(size);
+        if (GetSystemFirmwareTable('RSMB', 0, table.data(), size) == size)
+            readSystemInfo(table, make, model, serial);
+    }
+    addHardwareLine(out, "Make", make);
+    addHardwareLine(out, "Model", model);
+    addHardwareLine(out, "Serial number", serial);
+}
+
 // Turn an IPv4 socket address into text such as 192.168.1.10
 std::string ipText(const SOCKADDR* address) {
     char text[INET_ADDRSTRLEN] = "";
@@ -728,7 +785,9 @@ std::string capitalizeWords(const std::string& text) {
     std::istringstream lines(text);
     std::string line, result;
     while (std::getline(lines, line)) {
-        bool keep = line.rfind("Computer:", 0) == 0 || line.rfind("User:", 0) == 0;
+        bool keep = line.rfind("Computer:", 0) == 0 || line.rfind("User:", 0) == 0 ||
+            line.rfind("Make:", 0) == 0 || line.rfind("Model:", 0) == 0 ||
+            line.rfind("Serial Number:", 0) == 0 || line.rfind("Serial number:", 0) == 0;
         for (size_t i = 0; !keep && i < line.size(); ++i) {
             if (line[i] < 'a' || line[i] > 'z' ||
                 (i > 0 && line[i - 1] != ' ' && line[i - 1] != '(' && line[i - 1] != '['))
@@ -778,6 +837,7 @@ int main(int argc, char* argv[]) {
     addTimestamp(report);
     section(report, "SYSTEM");
     addComputerName(report);
+    addHardware(report);
     addUserName(report);
     addWindowsVersion(report);
     addUptime(report);

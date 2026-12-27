@@ -1,0 +1,70 @@
+=========== PC HEALTH REPORT ===========
+
+---------- NEEDS ATTENTION ----------
+  * Windows Update: Security Intelligence Update For Microsoft Defender Antivirus - KB2267602 (Version 1.467.201.0) - Current Channel (Broad)
+  * Driver Update: OPTIONAL - Apple, Inc. USBDevice Driver Update (552.0.0.0)
+  * Driver Update: Microsoft Corporation AudioProcessingObject Driver Update (1.0.4.55794)
+
+Generated: 2026-12-27 20:16:44
+
+---------- SYSTEM ----------
+Computer: DESKTOP-6VE1RM7
+Make: ASRock
+Model: B760M PG Lightning/D4
+Serial number: not set by manufacturer
+User: tornike
+OS: Windows 11 Pro 26H2 (Build 26300)
+Uptime: 1 Days, 8 Hours, 30 Minutes
+No Pending Restart Detected
+Windows Update: Not Paused [OK]
+Windows Updates Offered: FOUND (1)
+
+---------- MEMORY ----------
+RAM Total: 15.8 GB
+RAM Available: 5.5 GB
+RAM In Use: 65% [OK]
+
+---------- STORAGE ----------
+Drive C:\ 21.3 GB Free Of 149.7 GB [OK]
+Drive D:\ 50.2 GB Free Of 326.1 GB [OK]
+
+---------- SERVICES ----------
+Real-time Protection: [OK]
+Cloud Protection: [OK]
+Sample Submission: [OK]
+Tamper Protection: [OK]
+Antivirus Protection: [OK]
+Service Spooler: [OK]
+Service Dhcp: [OK]
+Service Dnscache: [OK]
+Service WinDefend: [OK]
+
+---------- NETWORK ----------
+Adapter: Ethernet 2
+  IPv4: 192.168.56.1
+  Subnet Mask: 255.255.255.0
+Adapter: Ethernet
+  IPv4: 192.168.100.6
+  Subnet Mask: 255.255.255.0
+  Gateway: 192.168.100.1
+  DNS: 192.168.100.1
+Step 1 - Router: [OK]
+Step 2 - Internet (8.8.8.8): [OK]
+Step 3 - DNS (google.com): [OK]
+Network Path Looks Fine [OK]
+
+---------- DRIVERS ----------
+Device Problems: None Found [OK]
+Realtek(R) Audio, Version 6.0.10007.1, Dated 6-23-2026
+VirtualBox Host-Only Ethernet Adapter, Version 7.2.22.25245, Dated 10-19-2026
+AMD High Definition Audio Device, Version 10.0.1.42, Dated 11-4-2025
+AMD Streaming Audio Device, Version 1.0.0.14, Dated 6-5-2024
+Realtek PCIe GbE Family Controller, Version 10.80.50.407, Dated 4-7-2026
+AMD Radeon RX 6650 XT, Version 32.0.21045.35002, Dated 12-10-2026
+Driver Updates Offered: FOUND (2)
+
+---------- ERRORS, LAST 24 HOURS ----------
+Recent Errors In System Log:
+  None Found
+Recent Errors In Application Log:
+  None Found

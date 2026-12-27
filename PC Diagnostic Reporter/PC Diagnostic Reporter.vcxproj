@@ -127,6 +127,7 @@
   <ItemGroup>
     <ClCompile Include="hud.cpp" />
     <ClCompile Include="PC Diagnostic Tool.cpp" />
+    <ClCompile Include="quickfixes.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="resource.h" />
