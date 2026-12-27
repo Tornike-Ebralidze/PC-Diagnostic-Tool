@@ -12,6 +12,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 #include "resource.h"  // IDI_ICON1
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
@@ -309,14 +310,19 @@ void paintHud(HWND window) {
     static HFONT font = CreateFontA(17, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
         0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, "Consolas");
     HGDIOBJ oldFont = SelectObject(dc, font);
-    writeText(dc, 20, 95, "SYSTEM // HEALTH", accent());
+    SetTextAlign(dc, TA_CENTER);
+    writeText(dc, 200, 95, "SYSTEM // HEALTH", accent());
+    SetTextAlign(dc, TA_LEFT);  // put it back for the rest of the HUD
     int y = 128;
+    std::vector<std::string> problems;  // each one says what to do
 
     MEMORYSTATUSEX mem = {};
     mem.dwLength = sizeof(mem);
     if (GlobalMemoryStatusEx(&mem))
         drawBar(dc, y, "RAM in use: " + std::to_string(mem.dwMemoryLoad) + "%",
             mem.dwMemoryLoad, mem.dwMemoryLoad > 85);
+    if (mem.dwMemoryLoad > 85)
+        problems.push_back("RAM is high. Close apps you are not using.");
 
     DWORD drives = GetLogicalDrives();
     for (int i = 0; i < 26; ++i) {
@@ -330,6 +336,9 @@ void paintHud(HWND window) {
         double used = 100.0 - 100.0 * free.QuadPart / total.QuadPart;
         drawBar(dc, y, std::string(root) + "  " + std::to_string(static_cast<int>(freeGB)) +
             " GB free", used, freeGB < 15 || used > 90);
+        if (freeGB < 15 || used > 90)
+            problems.push_back(std::string(1, root[0]) +
+                ": is low on space. Free up files in Settings > System > Storage.");
     }
 
     ULONGLONG hours = GetTickCount64() / 3600000;
@@ -342,6 +351,7 @@ void paintHud(HWND window) {
     addServices(services);
     std::string result = services.str();
     bool servicesOk = result.find("WARNING") == std::string::npos &&
+        result.find("CRITICAL") == std::string::npos &&
         result.find("unavailable") == std::string::npos;
 
     // Network path first: router, internet, DNS
@@ -353,6 +363,38 @@ void paintHud(HWND window) {
     drawTile(dc, 20, y + 120, "Restart pending", pending ? "Yes" : "No", pending ? 0 : 1);
     drawTile(dc, 204, y + 120, "Uptime", hours > 7 * 24 ? uptime + " reboot" : uptime,
         hours > 7 * 24 ? 0 : -1);
+    // Network: report only the first broken step
+    if (net == 0 && router == 0)
+        problems.push_back("Cannot reach the router. Check the cable or Wi-Fi.");
+    else if (net == 0)
+        problems.push_back("No internet reply. Restart the router or call your provider.");
+    else if (dns == 0)
+        problems.push_back("DNS failed. Check your DNS settings.");
+    if (!servicesOk)
+        problems.push_back("Check antivirus or services in the full report.");
+    if (pending)
+        problems.push_back("Restart the PC to finish updates.");
+    else if (hours > 7 * 24)
+        problems.push_back("Restart the PC, it has been on for over a week.");
+
+    std::string summary;
+    COLORREF colour = RGB(255, 77, 109);
+    if (!problems.empty()) {
+        summary = problems[0];
+        if (problems.size() > 1)
+            summary += " (+" + std::to_string(problems.size() - 1) + " more)";
+    }
+    else if (net < 0 || dns < 0) {
+        summary = "Checking the network...";
+        colour = textColour();
+    }
+    else {
+        summary = "All checks passed";
+        colour = darkMode ? RGB(77, 255, 166) : RGB(0, 125, 60);
+    }
+    RECT area = { 20, y + 184, 380, y + 260 };
+    SetTextColor(dc, colour);
+    DrawTextA(dc, summary.c_str(), -1, &area, DT_CENTER | DT_WORDBREAK);
     SelectObject(dc, oldFont);
     EndPaint(window, &paint);
 }

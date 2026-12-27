@@ -6,6 +6,8 @@
 #include <icmpapi.h>
 #include <setupapi.h>
 #include <wuapi.h>
+#include <wscapi.h>
+#pragma comment(lib, "wscapi.lib")
 #pragma comment(lib, "wuguid.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
@@ -159,9 +161,9 @@ void addNetworkCheck(std::ostream& out) {
     bool dnsOk = canResolve("google.com");
     WSACleanup();
 
-    out << "Step 1, router: " << (routerOk ? "[OK]" : "[WARNING: No reply]") << "\n"
-        << "Step 2, internet (8.8.8.8): " << (ipOk ? "[OK]" : "[WARNING: No reply]") << "\n"
-        << "Step 3, DNS (google.com): " << (dnsOk ? "[OK]" : "[WARNING: Failed]") << "\n";
+    out << "Step 1 - router: " << (routerOk ? "[OK]" : "[WARNING: No reply]") << "\n"
+        << "Step 2 - internet (8.8.8.8): " << (ipOk ? "[OK]" : "[WARNING: No reply]") << "\n"
+        << "Step 3 - DNS (google.com): " << (dnsOk ? "[OK]" : "[WARNING: Failed]") << "\n";
 
     if (!ipOk && !dnsOk && !routerOk)
         out << "[CRITICAL: Cannot reach the router. Check cable, Wi-Fi and router]\n";
@@ -275,7 +277,47 @@ void addWindowsVersion(std::ostream& out) {
 }
 
 // ---------- v5: services and pending reboot ----------
+// Read a number from HKLM. Returns false if it is missing or unreadable
+bool readNumber(const char* path, const char* name, DWORD& value) {
+    DWORD size = sizeof(value);
+    return RegGetValueA(HKEY_LOCAL_MACHINE, path, name,
+        RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+        nullptr, &value, &size) == ERROR_SUCCESS;
+}
+
+void addSetting(std::ostream& out, const char* label, bool off) {
+    out << label << ": " << (off ? "[CRITICAL: Off]" : "[OK]") << "\n";
+}
+
+// Each Defender switch, as stored in the registry
+void addDefenderSettings(std::ostream& out) {
+    DWORD value = 0;
+    // This value only exists once real-time protection has been changed
+    addSetting(out, "Real-time protection",
+        readNumber("SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection",
+            "DisableRealtimeMonitoring", value) && value == 1);
+    value = 0;
+    if (readNumber("SOFTWARE\\Microsoft\\Windows Defender\\Spynet", "SpyNetReporting", value))
+        addSetting(out, "Cloud protection", value == 0);
+    if (readNumber("SOFTWARE\\Microsoft\\Windows Defender\\Spynet", "SubmitSamplesConsent", value))
+        addSetting(out, "Sample submission", value == 0 || value == 2);
+    if (readNumber("SOFTWARE\\Microsoft\\Windows Defender\\Features", "TamperProtection", value))
+        addSetting(out, "Tamper protection", value != 1 && value != 5);
+}
+
 void addServices(std::ostream& out) {
+    addDefenderSettings(out);
+    // Ask Windows Security Center whether antivirus protection is healthy
+    WSC_SECURITY_PROVIDER_HEALTH health;
+    HRESULT result = WscGetSecurityProviderHealth(WSC_SECURITY_PROVIDER_ANTIVIRUS, &health);
+    out << "Antivirus protection: ";
+    if (result != S_OK)
+        out << "unavailable\n";
+    else if (health == WSC_SECURITY_PROVIDER_HEALTH_GOOD)
+        out << "[OK]\n";
+    else
+        out << "[CRITICAL: Off or needs attention]\n";
+
     SC_HANDLE manager = OpenSCManagerA(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!manager) {
         out << "Services: unavailable\n";
