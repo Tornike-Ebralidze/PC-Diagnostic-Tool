@@ -16,6 +16,7 @@
 #pragma comment(lib, "cfgmgr32.lib")
 #include <winevt.h>
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <lmcons.h>  // UNLEN (max user name length)
 #include <ctime>
@@ -170,11 +171,11 @@ void addNetworkCheck(std::ostream& out) {
     else if (!ipOk && !dnsOk)
         out << "[CRITICAL: Router replies but internet does not. Check router or provider]\n";
     else if (!dnsOk)
-        out << "[TIP: Internet replies but names fail. Check DNS settings]\n";
+        out << "[WARNING: Internet replies but names fail. Check DNS settings]\n";
     else if (!ipOk)
-        out << "[TIP: DNS works but ping does not. Ping may be blocked]\n";
+        out << "Note: DNS works but ping does not. Ping may be blocked\n";
     else if (!routerOk)
-        out << "[TIP: Internet works. The router may just ignore ping]\n";
+        out << "Note: Internet works. The router may just ignore ping\n";
     else
         out << "Network path looks fine [OK]\n";
 }
@@ -238,15 +239,21 @@ void addUptime(std::ostream& out) {
     ULONGLONG minutes = GetTickCount64() / 60000;  // milliseconds to minutes
     out << "Uptime: " << minutes / 1440 << " days, "
         << (minutes / 60) % 24 << " hours, "
-        << minutes % 60 << " minutes\n";
-    if (minutes > 7 * 1440)
-        out << "[TIP: Reboot recommended]\n";
+        << minutes % 60 << " minutes";
+    if (minutes >= 7 * 1440)
+        out << " [CRITICAL: A week or more, restart recommended]";
+    out << "\n";
 }
 
 // Convert Windows wide text to UTF-8
 std::string toUtf8(const wchar_t* wide) {
-    char text[512] = "";
-    WideCharToMultiByte(CP_UTF8, 0, wide, -1, text, sizeof(text), nullptr, nullptr);
+    // First call asks how much room is needed, so long text is never lost
+    int size = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 1)
+        return "";
+    std::string text(size, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, &text[0], size, nullptr, nullptr);
+    text.resize(size - 1);  // drop the terminator
     return text;
 }
 
@@ -289,8 +296,26 @@ void addSetting(std::ostream& out, const char* label, bool off) {
     out << label << ": " << (off ? "[CRITICAL: Off]" : "[OK]") << "\n";
 }
 
+bool defenderRunning() {
+    SC_HANDLE manager = OpenSCManagerA(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!manager)
+        return false;
+    SC_HANDLE service = OpenServiceA(manager, "WinDefend", SERVICE_QUERY_STATUS);
+    SERVICE_STATUS status = {};
+    bool running = service && QueryServiceStatus(service, &status) &&
+        status.dwCurrentState == SERVICE_RUNNING;
+    if (service) CloseServiceHandle(service);
+    CloseServiceHandle(manager);
+    return running;
+}
+
 // Each Defender switch, as stored in the registry
 void addDefenderSettings(std::ostream& out) {
+    // The switches mean nothing if Defender itself is not running
+    if (!defenderRunning()) {
+        out << "Microsoft Defender: not running\n";
+        return;
+    }
     DWORD value = 0;
     // This value only exists once real-time protection has been changed
     addSetting(out, "Real-time protection",
@@ -311,7 +336,9 @@ void addServices(std::ostream& out) {
     WSC_SECURITY_PROVIDER_HEALTH health;
     HRESULT result = WscGetSecurityProviderHealth(WSC_SECURITY_PROVIDER_ANTIVIRUS, &health);
     out << "Antivirus protection: ";
-    if (result != S_OK)
+    if (result != S_OK && !defenderRunning())
+        out << "[CRITICAL: No working antivirus detected]\n";
+    else if (result != S_OK)
         out << "unavailable\n";
     else if (health == WSC_SECURITY_PROVIDER_HEALTH_GOOD)
         out << "[OK]\n";
@@ -358,7 +385,7 @@ void addPendingReboot(std::ostream& out) {
     out << (rebootPending() ? "[WARNING: Restart pending]\n" : "No pending restart detected\n");
 }
 
-// First line of the message Event Viewer would show
+// The message Event Viewer would show
 std::string eventMessage(const wchar_t* provider, EVT_HANDLE event) {
     std::string result = "(description unavailable)";
     EVT_HANDLE source = EvtOpenPublisherMetadata(nullptr, provider, nullptr, 0, 0);
@@ -371,13 +398,40 @@ std::string eventMessage(const wchar_t* provider, EVT_HANDLE event) {
         if (EvtFormatMessage(source, event, 0, 0, nullptr, EvtFormatMessageEvent,
             needed, text.data(), &needed)) {
             std::wstring line(text.data());
-            line = line.substr(0, line.find_first_of(L"\r\n"));
-            if (line.size() > 120)
-                line = line.substr(0, 120) + L"...";
+            std::replace(line.begin(), line.end(), L'\r', L' ');  // keep it all in one paragraph
+            std::replace(line.begin(), line.end(), L'\n', L' ');
             result = toUtf8(line.c_str());
         }
     }
     EvtClose(source);
+    return result;
+}
+
+// Wrap a long message into indented lines, and remove the extra spaces
+std::string wrapText(const std::string& text) {
+    const size_t width = 68;
+    const std::string indent = "      ";
+    std::istringstream words(text);
+    std::string word, line, result;
+    while (words >> word) {
+        if (!line.empty() && line.size() + 1 + word.size() > width) {
+            result += indent + line + "\n";
+            line.clear();
+        }
+        while (word.size() > width) {  // long paths: break after a \ or _
+            size_t cut = word.find_last_of("\\_", width - 1);
+            if (cut == std::string::npos || cut < width / 3) {
+                cut = width - 1;
+                while (cut > 0 && (word[cut + 1] & 0xC0) == 0x80)  // don't split a character
+                    --cut;
+            }
+            result += indent + word.substr(0, cut + 1) + "\n";
+            word.erase(0, cut + 1);
+        }
+        line += (line.empty() ? "" : " ") + word;
+    }
+    if (!line.empty())
+        result += indent + line + "\n";
     return result;
 }
 
@@ -411,7 +465,7 @@ void addEvents(std::ostream& out, const wchar_t* log) {
                 out << "  " << local.wHour << ":" << (local.wMinute < 10 ? "0" : "")
                     << local.wMinute << "  ID " << values[EvtSystemEventID].UInt16Val
                     << "  " << toUtf8(values[EvtSystemProviderName].StringVal) << "\n"
-                    << "      " << eventMessage(values[EvtSystemProviderName].StringVal, event) << "\n";
+                    << wrapText(eventMessage(values[EvtSystemProviderName].StringVal, event)) << "\n\n";
                 ++count;
             }
             EvtClose(event);
@@ -492,6 +546,7 @@ const char* problemText(ULONG code) {
     case 10: return "device cannot start";
     case 22: return "device is disabled";
     case 28: return "no driver installed";
+    case 31: return "Windows cannot load the driver";
     case 43: return "device reported a failure";
     default: return "check Device Manager";
     }
@@ -538,13 +593,13 @@ void addDrivers(std::ostream& out) {
         // Built-in Microsoft drivers often carry very old dates, so skip them
         if (provider == "Microsoft" && !basic)
             continue;
-        drivers << name << "\n  Version " << version << ", dated " << date;
+        drivers << name << ", version " << version << ", dated " << date;
         size_t dash = date.rfind('-');
         if (basic)
             drivers << " [WARNING: Generic display driver]";
         else if (dash != std::string::npos &&
             today.wYear - std::atoi(date.c_str() + dash + 1) > 5)
-            drivers << " [TIP: Driver over 5 years old]";
+            drivers << " [WARNING: Driver over 5 years old]";
         drivers << "\n";
     }
     SetupDiDestroyDeviceInfoList(devices);
@@ -557,14 +612,16 @@ void addDrivers(std::ostream& out) {
 }
 
 // Ask Windows Update what is waiting. type is "Driver" or "Software"
-void addUpdates(std::ostream& out, const std::wstring& type, const char* label) {
+void addUpdates(std::ostream& out, const std::wstring& type, const char* label, std::string& pending) {
     HRESULT started = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     IUpdateSession* session = nullptr;
     IUpdateSearcher* searcher = nullptr;
     ISearchResult* result = nullptr;
     IUpdateCollection* updates = nullptr;
+    // Without DeploymentAction, Windows leaves out optional updates
+    std::wstring base = L"IsInstalled=0 and IsHidden=0 and Type='" + type + L"' and DeploymentAction=";
     BSTR query = SysAllocString(
-        (L"IsInstalled=0 and IsHidden=0 and Type='" + type + L"'").c_str());
+        (base + L"'Installation' or " + base + L"'OptionalInstallation'").c_str());
     OperationResultCode outcome = orcFailed;
     LONG count = 0;
 
@@ -581,15 +638,32 @@ void addUpdates(std::ostream& out, const std::wstring& type, const char* label) 
         out << label << " update check: [WARNING: Could not complete]\n";
     else if (count == 0)
         out << label << " updates offered: none [OK]\n";
+    else
+        out << label << " updates offered: FOUND (" << count << ")\n";
 
+    // Remember each name for NEEDS ATTENTION
     for (LONG i = 0; ok && i < count; ++i) {
         IUpdate* update = nullptr;
+        if (FAILED(updates->get_Item(i, &update)))
+            continue;
         BSTR title = nullptr;
-        if (SUCCEEDED(updates->get_Item(i, &update)) &&
-            SUCCEEDED(update->get_Title(&title)) && title)
-            out << std::string(toUtf8(title)) << " [TIP: " << label << " update available]\n";
-        SysFreeString(title);
-        if (update) update->Release();
+        if (SUCCEEDED(update->get_Title(&title)) && title) {
+            // Windows marks optional updates in one of two ways
+            DeploymentAction action = daNone;
+            bool optional = SUCCEEDED(update->get_DeploymentAction(&action)) &&
+                static_cast<int>(action) == 4;  // 4 = optional installation
+            IUpdate3* extra = nullptr;
+            if (SUCCEEDED(update->QueryInterface(IID_IUpdate3, reinterpret_cast<void**>(&extra)))) {
+                VARIANT_BOOL browseOnly = VARIANT_FALSE;
+                if (SUCCEEDED(extra->get_BrowseOnly(&browseOnly)) && browseOnly == VARIANT_TRUE)
+                    optional = true;
+                extra->Release();
+            }
+            pending += "  * " + std::string(label) + " update: " +
+                (optional ? "OPTIONAL - " : "") + toUtf8(title) + "\n";
+            SysFreeString(title);
+        }
+        update->Release();
     }
 
     // COM objects must be released by hand
@@ -601,36 +675,87 @@ void addUpdates(std::ostream& out, const std::wstring& type, const char* label) 
     if (SUCCEEDED(started)) CoUninitialize();
 }
 
+// Settings stores the end of a pause as text, such as 2027-01-05T10:00:00Z (UTC)
+bool updatesPaused(std::string& until) {
+    char value[64] = "";
+    DWORD size = sizeof(value);
+    if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings",
+        "PauseUpdatesExpiryTime", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+        nullptr, value, &size) != ERROR_SUCCESS)
+        return false;
+    SYSTEMTIME now;
+    GetSystemTime(&now);  // UTC, to match the stored text
+    char today[32];
+    sprintf_s(today, "%04d-%02d-%02dT%02d:%02d:%02dZ", now.wYear, now.wMonth, now.wDay,
+        now.wHour, now.wMinute, now.wSecond);
+    std::string end = value;
+    if (end.size() < 10 || end <= today)  // empty or already over
+        return false;
+    until = end.substr(0, 10);
+    return true;
+}
+
+void addUpdatePause(std::ostream& out) {
+    std::string until;
+    if (updatesPaused(until))
+        out << "Windows Update: [WARNING: Paused until " << until << "]\n";
+    else
+        out << "Windows Update: not paused [OK]\n";
+}
+
 void section(std::ostream& out, const char* title) {
     out << "\n---------- " << title << " ----------\n";
 }
 
-// Title, then every flagged line, then the details
-std::string tidyReport(const std::string& body) {
+// Capitalize the first letter of each word. Names and web addresses stay as they are
+std::string capitalizeWords(const std::string& text) {
+    std::istringstream lines(text);
+    std::string line, result;
+    while (std::getline(lines, line)) {
+        bool keep = line.rfind("Computer:", 0) == 0 || line.rfind("User:", 0) == 0;
+        for (size_t i = 0; !keep && i < line.size(); ++i) {
+            if (line[i] < 'a' || line[i] > 'z' ||
+                (i > 0 && line[i - 1] != ' ' && line[i - 1] != '(' && line[i - 1] != '['))
+                continue;
+            size_t dot = line.find_first_of(" .", i);  // a dot inside means an address
+            if (dot != std::string::npos && line[dot] == '.' &&
+                dot + 1 < line.size() && std::isalnum(static_cast<unsigned char>(line[dot + 1])))
+                continue;
+            line[i] = static_cast<char>(line[i] - 'a' + 'A');
+        }
+        result += line + "\n";
+    }
+    return result;
+}
+
+// Title, then every flagged line and pending update, then the details
+std::string tidyReport(const std::string& body, const std::string& pending) {
     std::istringstream lines(body);
     std::string line, problems;
     while (std::getline(lines, line))
         if (line.find("[WARNING") != std::string::npos ||
-            line.find("[CRITICAL") != std::string::npos ||
-            line.find("[TIP") != std::string::npos)
+            line.find("[CRITICAL") != std::string::npos)
             problems += "  * " + line + "\n";
+    problems += pending;
     if (problems.empty())
         problems = "  No problems flagged by these checks.\n";
-    return "=========== PC HEALTH REPORT ===========\n"
-        "\n---------- NEEDS ATTENTION ----------\n" + problems + body;
+    return capitalizeWords("=========== PC HEALTH REPORT ===========\n"
+        "\n---------- NEEDS ATTENTION ----------\n" + problems + "\n" + body);
 }
 
 int main(int argc, char* argv[]) {
     std::string flag = argc > 1 ? argv[1] : "";
-    if (argc > 2 || (flag != "" && flag != "--silent" && flag != "--menu" && flag != "--hud" && flag != "--cli")) {
-        std::cout << "Usage: program [--silent | --menu | --hud | --cli]\n";
+    if (argc > 2 || (flag != "" && flag != "--silent" && flag != "--refresh" &&
+        flag != "--menu" && flag != "--hud" && flag != "--cli")) {
+        std::cout << "Usage: program [--silent | --refresh | --menu | --hud | --cli]\n";
         return 2;
     }
     if (flag == "" || flag == "--hud") {  // double-click opens the HUD
         runHud();
         return 0;
     }
-    bool silent = flag == "--silent";
+    bool silent = flag == "--silent" || flag == "--refresh";
+    std::string pending;  // names of waiting updates
 
     std::ostringstream report;  // build once, then print and save
     report << std::fixed << std::setprecision(1);
@@ -641,6 +766,10 @@ int main(int argc, char* argv[]) {
     addWindowsVersion(report);
     addUptime(report);
     addPendingReboot(report);
+    addUpdatePause(report);
+    if (!silent)
+        std::cout << "Asking Windows Update, this can take a while...\n";
+    addUpdates(report, L"Software", "Windows", pending);
     section(report, "MEMORY");
     addMemory(report);
     section(report, "STORAGE");
@@ -655,13 +784,11 @@ int main(int argc, char* argv[]) {
     addDrivers(report);
     if (!silent)
         std::cout << "Asking Windows Update, this can take a while...\n";
-    addUpdates(report, L"Driver", "Driver");
-    section(report, "WINDOWS UPDATE");
-    addUpdates(report, L"Software", "Windows");
+    addUpdates(report, L"Driver", "Driver", pending);
     section(report, "ERRORS, LAST 24 HOURS");
     addEvents(report, L"System");
     addEvents(report, L"Application");
-    std::string text = tidyReport(report.str());
+    std::string text = tidyReport(report.str(), pending);
 
     std::ofstream file("health_report.txt");
     file << text;

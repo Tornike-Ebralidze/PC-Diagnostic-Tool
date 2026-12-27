@@ -45,6 +45,7 @@ void writeText(HDC dc, int x, int y, const std::string& text, COLORREF colour) {
 bool canPing(unsigned long target);
 bool canResolve(const char* host);
 bool rebootPending();
+bool updatesPaused(std::string& until);
 void addAdapters(std::ostream& out, unsigned long& gateway);
 void addServices(std::ostream& out);
 std::atomic<int> routerState{ -1 };
@@ -158,16 +159,32 @@ void colourReport() {
         { L"[OK", RGB(90, 210, 120), RGB(0, 125, 50) },
         { L"[WARNING", RGB(240, 200, 60), RGB(155, 100, 0) },
         { L"[CRITICAL", RGB(255, 95, 95), RGB(190, 0, 0) },
-        { L"[TIP", RGB(100, 180, 255), RGB(0, 90, 180) } };
+        { L"FOUND (", RGB(255, 150, 50), RGB(200, 85, 0) } };
     for (const Tag& tag : tags) {
         for (size_t at = text.find(tag.start); at != std::wstring::npos;
             at = text.find(tag.start, at + 1)) {
-            size_t end = text.find(L']', at);
+            // Tags end with ], the FOUND count ends with )
+            size_t end = text.find(tag.start[0] == L'[' ? L']' : L')', at);
             if (end == std::wstring::npos)
                 break;
             CHARRANGE range = { static_cast<LONG>(at), static_cast<LONG>(end + 1) };
             SendMessageW(reportText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range));
             setTextColourOf(SCF_SELECTION, darkMode ? tag.dark : tag.light);
+        }
+    }
+    // Update lines: blue for Windows, purple for drivers
+    const Tag kinds[] = {
+        { L"  * Windows Update:", RGB(90, 170, 255), RGB(0, 90, 200) },
+        { L"  * Driver Update:", RGB(200, 140, 255), RGB(120, 40, 180) } };
+    for (const Tag& kind : kinds) {
+        for (size_t at = text.find(kind.start); at != std::wstring::npos;
+            at = text.find(kind.start, at + 1)) {
+            size_t end = text.find(L'\n', at);
+            if (end == std::wstring::npos)
+                end = text.size();
+            CHARRANGE range = { static_cast<LONG>(at), static_cast<LONG>(end) };
+            SendMessageW(reportText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range));
+            setTextColourOf(SCF_SELECTION, darkMode ? kind.dark : kind.light);
         }
     }
     // Section headings get the accent colour
@@ -218,8 +235,11 @@ void saveHtml(HWND window) {
     std::ostringstream body;
     std::string line;
     while (std::getline(lines, line)) {
-        const char* style = line.find("[CRITICAL") != std::string::npos ? "bad"
-            : line.find("[WARNING") != std::string::npos ? "warn"
+        const char* style = line.find("  * Windows Update:") == 0 ? "win"
+            : line.find("  * Driver Update:") == 0 ? "drv"
+            : line.find("[CRITICAL") != std::string::npos ? "bad"
+            : line.find("[WARNING") != std::string::npos ||
+            line.find("FOUND (") != std::string::npos ? "warn"
             : line.find("[OK") != std::string::npos ? "ok" : "";
         body << "<span class='" << style << "'>";
         for (char c : line) {  // escape characters HTML treats as code
@@ -238,7 +258,7 @@ void saveHtml(HWND window) {
     file << "<!doctype html><meta charset='utf-8'><title>PC Health Report</title>"
         << "<style>body{background:#1e1e1e;color:#e6e6e6;padding:2em}"
         << "pre{font:15px Consolas,monospace;white-space:pre-wrap}"
-        << ".ok{color:#5ad278}.warn{color:#f0c83c}.bad{color:#ff5f5f}</style><pre>"
+        << ".ok{color:#5ad278}.warn{color:#f0c83c}.bad{color:#ff5f5f}.win{color:#5aaaff}.drv{color:#c88cff}</style><pre>"
         << body.str() << "</pre>";
     file.close();
     if (file)
@@ -361,8 +381,8 @@ void paintHud(HWND window) {
     drawTile(dc, 20, y + 60, "DNS", dns < 0 ? "Checking..." : dns ? "OK" : "Failed", dns);
     drawTile(dc, 204, y + 60, "Services", servicesOk ? "OK" : "Check report", servicesOk);
     drawTile(dc, 20, y + 120, "Restart pending", pending ? "Yes" : "No", pending ? 0 : 1);
-    drawTile(dc, 204, y + 120, "Uptime", hours > 7 * 24 ? uptime + " reboot" : uptime,
-        hours > 7 * 24 ? 0 : -1);
+    drawTile(dc, 204, y + 120, "Uptime", hours >= 7 * 24 ? uptime + " reboot" : uptime,
+        hours >= 7 * 24 ? 0 : -1);
     // Network: report only the first broken step
     if (net == 0 && router == 0)
         problems.push_back("Cannot reach the router. Check the cable or Wi-Fi.");
@@ -374,8 +394,12 @@ void paintHud(HWND window) {
         problems.push_back("Check antivirus or services in the full report.");
     if (pending)
         problems.push_back("Restart the PC to finish updates.");
-    else if (hours > 7 * 24)
-        problems.push_back("Restart the PC, it has been on for over a week.");
+    else if (hours >= 7 * 24)
+        problems.push_back("Restart the PC, it has been on for a week or more.");
+
+    std::string until;
+    if (updatesPaused(until))
+        problems.push_back("Windows Update is paused. Resume it in Settings > Windows Update.");
 
     std::string summary;
     COLORREF colour = RGB(255, 77, 109);
@@ -399,34 +423,79 @@ void paintHud(HWND window) {
     EndPaint(window, &paint);
 }
 
-// Run this same program with --silent in the background
-void startReport(HWND window) {
+bool refreshing = false;   // is the current run an automatic one?
+ULONGLONG lastRun = 0;     // when the last run finished
+
+// Run this same program in the background
+void startReport(HWND window, bool refresh = false) {
+    if (reportProcess) {
+        if (refresh || !refreshing)
+            return;
+        // The button was clicked during a refresh: stop it and do a full run
+        TerminateProcess(reportProcess, 1);
+        WaitForSingleObject(reportProcess, 1000);
+        CloseHandle(reportProcess);
+        reportProcess = nullptr;
+    }
     char path[MAX_PATH];
     DWORD length = GetModuleFileNameA(nullptr, path, MAX_PATH);
     if (length == 0 || length == MAX_PATH)
         return;
-    std::string command = "\"" + std::string(path) + "\" --silent";
+    std::string command = "\"" + std::string(path) + "\"" +
+        (refresh ? " --refresh" : " --silent");
     STARTUPINFOA startup = {};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION info = {};
     if (!CreateProcessA(path, &command[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
         nullptr, nullptr, &startup, &info)) {
-        MessageBoxA(window, "Could not start the report.", "PC Diagnostic Tool", MB_ICONERROR);
+        if (!refresh)
+            MessageBoxA(window, "Could not start the report.", "PC Diagnostic Tool", MB_ICONERROR);
         return;
     }
     CloseHandle(info.hThread);
     reportProcess = info.hProcess;
-    SetDlgItemTextA(window, REPORT_BUTTON, "Running...");
-    EnableWindow(GetDlgItem(window, REPORT_BUTTON), FALSE);
+    refreshing = refresh;
+    if (!refresh) {
+        SetDlgItemTextA(window, REPORT_BUTTON, "Running...");
+        EnableWindow(GetDlgItem(window, REPORT_BUTTON), FALSE);
+    }
+}
+
+// Reload the open report without jumping back to the top
+void updateReport() {
+    DWORD from = 0, to = 0;
+    SendMessageW(reportText, EM_GETSEL, reinterpret_cast<WPARAM>(&from),
+        reinterpret_cast<LPARAM>(&to));
+    if (from != to)
+        return;  // don't wipe text the user is selecting
+    POINT scroll = {};
+    SendMessageW(reportText, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+    SendMessageW(reportText, WM_SETREDRAW, FALSE, 0);
+    SetWindowTextW(reportText, widen(readReport()).c_str());
+    colourReport();
+    SendMessageW(reportText, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+    SendMessageW(reportText, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(reportText, nullptr, TRUE);
 }
 
 void checkReport(HWND window) {
-    if (!reportProcess || WaitForSingleObject(reportProcess, 0) != WAIT_OBJECT_0)
+    if (!reportProcess) {
+        if (reportWindow && !IsIconic(reportWindow) && GetTickCount64() - lastRun >= 60000)
+            startReport(window, true);
+        return;
+    }
+    if (WaitForSingleObject(reportProcess, 0) != WAIT_OBJECT_0)
         return;
     DWORD code = 1;
     GetExitCodeProcess(reportProcess, &code);
     CloseHandle(reportProcess);
     reportProcess = nullptr;
+    lastRun = GetTickCount64();
+    if (refreshing) {
+        if (code == 0 && reportWindow)
+            updateReport();
+        return;
+    }
     SetDlgItemTextA(window, REPORT_BUTTON, "Run full report");
     EnableWindow(GetDlgItem(window, REPORT_BUTTON), TRUE);
     if (code == 0)
